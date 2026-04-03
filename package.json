@@ -1,0 +1,20 @@
+{
+  "name": "continue-claude",
+  "version": "0.1.0",
+  "description": "Simple tmux-based helper that resumes a Claude session after rate limit reset",
+  "type": "module",
+  "bin": {
+    "continue-claude": "./bin/continue-claude"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "claude",
+    "claude-code",
+    "tmux",
+    "rate-limit",
+    "retry"
+  ]
+}

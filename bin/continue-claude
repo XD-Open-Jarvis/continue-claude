@@ -1,0 +1,241 @@
+#!/usr/bin/env node
+
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+const DEFAULT_MARGIN_SECONDS = 60;
+const DEFAULT_SCAN_SECONDS = 60;
+const DEFAULT_CAPTURE_LINES = 40;
+const DEFAULT_RETRY_MESSAGE = 'continue';
+
+function usage() {
+  console.log('Usage: continue-claude <pane-id> [--scan 60] [--margin 60] [--message "continue"] [--dry-run]');
+  console.log('Example: continue-claude %2');
+  console.log('       continue-claude --list-panes');
+}
+
+function parseArgs(argv) {
+  const args = [...argv];
+  if (args[0] === '--list-panes') {
+    return { listPanes: true };
+  }
+
+  const pane = args.shift();
+  if (!pane || pane === '-h' || pane === '--help') {
+    usage();
+    process.exit(pane ? 0 : 1);
+  }
+
+  let scanSeconds = DEFAULT_SCAN_SECONDS;
+  let marginSeconds = DEFAULT_MARGIN_SECONDS;
+  let retryMessage = DEFAULT_RETRY_MESSAGE;
+  let dryRun = false;
+
+  while (args.length > 0) {
+    const flag = args.shift();
+    if (flag === '--dry-run') {
+      dryRun = true;
+      continue;
+    }
+
+    const value = args.shift();
+
+    if (flag === '--scan' && value) {
+      scanSeconds = Number(value);
+      continue;
+    }
+    if (flag === '--margin' && value) {
+      marginSeconds = Number(value);
+      continue;
+    }
+    if (flag === '--message' && value) {
+      retryMessage = value;
+      continue;
+    }
+
+    console.error(`Unknown or incomplete argument: ${flag}`);
+    usage();
+    process.exit(1);
+  }
+
+  if (!pane.startsWith('%')) {
+    console.error(`Invalid pane id: ${pane}. Expected something like %2`);
+    process.exit(1);
+  }
+  if (!Number.isFinite(scanSeconds) || scanSeconds < 1) {
+    console.error(`Invalid --scan value: ${scanSeconds}`);
+    process.exit(1);
+  }
+  if (!Number.isFinite(marginSeconds) || marginSeconds < 0) {
+    console.error(`Invalid --margin value: ${marginSeconds}`);
+    process.exit(1);
+  }
+  if (!retryMessage) {
+    console.error('--message must not be empty');
+    process.exit(1);
+  }
+
+  return { pane, scanSeconds, marginSeconds, retryMessage, dryRun };
+}
+
+async function listPanes() {
+  const format = '#{session_name}:#{window_index}.#{pane_index} #{pane_id} #{pane_current_command} #{pane_title}';
+  const { stdout } = await execFileAsync('tmux', ['list-panes', '-a', '-F', format]);
+  process.stdout.write(stdout);
+}
+
+async function capturePane(pane) {
+  const { stdout } = await execFileAsync('tmux', ['capture-pane', '-pt', pane, '-S', `-${DEFAULT_CAPTURE_LINES}`]);
+  return stdout;
+}
+
+async function paneExists(pane) {
+  try {
+    await execFileAsync('tmux', ['display-message', '-pt', pane, '#{pane_id}']);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function sendKeys(pane, text) {
+  await execFileAsync('tmux', ['send-keys', '-t', pane, text, 'Enter']);
+}
+
+function stripAnsi(text) {
+  return text.replace(/\x1b\[[\x20-\x3f]*[\x40-\x7e]/g, '');
+}
+
+function parseWaitMs(text, marginSeconds) {
+  const cleaned = stripAnsi(text);
+
+  const relative = cleaned.match(/(?:try again|wait|resets?\s+in)[:\s]*(?:for\s+)?(?:in\s+)?(\d+)\s*(hours?|minutes?|mins?|h|m)\b/i);
+  if (relative) {
+    const amount = Number(relative[1]);
+    const unit = relative[2].toLowerCase();
+    const baseMs = unit.startsWith('h') ? amount * 3600_000 : amount * 60_000;
+    return baseMs + marginSeconds * 1000;
+  }
+
+  const absolute = cleaned.match(/resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
+  if (absolute) {
+    let hour = Number(absolute[1]);
+    const minute = absolute[2] ? Number(absolute[2]) : 0;
+    const ampm = absolute[3]?.toLowerCase() || null;
+
+    if (ampm === 'pm' && hour !== 12) hour += 12;
+    if (ampm === 'am' && hour === 12) hour = 0;
+
+    const now = new Date();
+    const target = new Date(now);
+    target.setSeconds(0, 0);
+    target.setHours(hour, minute, 0, 0);
+
+    if (target.getTime() <= now.getTime()) {
+      target.setDate(target.getDate() + 1);
+    }
+
+    return (target.getTime() - now.getTime()) + marginSeconds * 1000;
+  }
+
+  return null;
+}
+
+function findRateLimitText(text) {
+  const cleaned = stripAnsi(text);
+  const lines = cleaned.split('\n').map((line) => line.trim()).filter(Boolean);
+
+  const limitPatterns = [
+    /(?:hit|exceeded|reached).*(?:your|the)\s*(?:\d+-hour\s+)?limit/i,
+    /\d+-hour limit/i,
+    /limit reached/i,
+    /usage limit/i,
+    /out of.*usage/i,
+    /rate limit/i,
+    /try again in/i,
+  ];
+  const resetPatterns = [
+    /resets?\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?/i,
+    /resets?\s+in[:\s]\s*\d/i,
+    /try again in \d+\s*(?:hours?|minutes?|h|m)/i,
+  ];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!limitPatterns.some((pattern) => pattern.test(line))) continue;
+
+    const nearby = lines.slice(Math.max(0, i - 3), Math.min(lines.length, i + 4));
+    const resetLine = nearby.find((candidate) => resetPatterns.some((pattern) => pattern.test(candidate)));
+    return resetLine || line;
+  }
+
+  return null;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function main() {
+  const parsed = parseArgs(process.argv.slice(2));
+
+  if (parsed.listPanes) {
+    await listPanes();
+    process.exit(0);
+  }
+
+  const { pane, scanSeconds, marginSeconds, retryMessage, dryRun } = parsed;
+
+  if (!(await paneExists(pane))) {
+    console.error(`Pane not found: ${pane}`);
+    process.exit(1);
+  }
+
+  console.log(`Monitoring pane ${pane}`);
+  console.log(`Initial check: immediate, scan interval: ${scanSeconds}s, margin: ${marginSeconds}s, message: ${JSON.stringify(retryMessage)}, dry run: ${dryRun}`);
+
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    if (!(await paneExists(pane))) {
+      console.error(`Pane disappeared: ${pane}`);
+      process.exit(1);
+    }
+
+    const paneText = await capturePane(pane);
+    const rateLimitText = findRateLimitText(paneText);
+
+    if (!rateLimitText) {
+      await sleep(scanSeconds * 1000);
+      continue;
+    }
+
+    const waitMs = parseWaitMs(rateLimitText, marginSeconds) ?? (5 * 3600_000 + marginSeconds * 1000);
+    const sendAt = new Date(Date.now() + waitMs);
+
+    console.log(`Rate limit detected in ${pane}: ${rateLimitText}`);
+    console.log(`Waiting ${Math.round(waitMs / 1000)}s before sending ${JSON.stringify(retryMessage)}`);
+    console.log(`Planned send time: ${sendAt.toLocaleString()}`);
+
+    if (dryRun) {
+      process.exit(0);
+    }
+
+    await sleep(waitMs);
+
+    if (!(await paneExists(pane))) {
+      console.error(`Pane disappeared before retry: ${pane}`);
+      process.exit(1);
+    }
+
+    await sendKeys(pane, retryMessage);
+    console.log(`Sent retry message to ${pane} at ${new Date().toLocaleString()}`);
+    process.exit(0);
+  }
+}
+
+main().catch((error) => {
+  console.error(error.message);
+  process.exit(1);
+});
